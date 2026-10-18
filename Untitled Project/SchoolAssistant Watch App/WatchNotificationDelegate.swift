@@ -1,47 +1,36 @@
-
 import Foundation
 import UserNotifications
 
 extension Notification.Name {
-    static let openSchoolActivity =
-        Notification.Name("openSchoolActivity")
+    static let openSchoolActivity = Notification.Name("openSchoolActivity")
 }
 
-final class WatchNotificationDelegate:
-    NSObject, UNUserNotificationCenterDelegate,
-    @unchecked Sendable {
-
+final class WatchNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = WatchNotificationDelegate()
 
-    // Called when the user taps a notification.
+    // Show a notification even when the app is already open.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        return [.banner, .sound, .list]
+    }
+
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-
-        guard response.actionIdentifier ==
-                UNNotificationDefaultActionIdentifier else {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let id = response.notification.request.content.userInfo["activityID"] as? String else {
             return
         }
 
-        guard let activityID = response.notification
-            .request.content.userInfo["activityID"] as? String
-        else {
-            return
+        if let uuid = UUID(uuidString: id) {
+            ReminderManager.cancelFollowUps(id: uuid)
         }
-
         await MainActor.run {
-            // Save it in case the app is still launching.
-            UserDefaults.standard.set(
-                activityID,
-                forKey: "pendingActivityID"
-            )
-
-            // Tell the active screen to navigate.
-            NotificationCenter.default.post(
-                name: .openSchoolActivity,
-                object: activityID
-            )
+            UserDefaults.standard.set(id, forKey: "pendingSchoolActivityID")
+            NotificationCenter.default.post(name: .openSchoolActivity, object: nil)
         }
     }
 }

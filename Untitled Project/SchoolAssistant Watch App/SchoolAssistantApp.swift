@@ -2,6 +2,7 @@
 import SwiftUI
 import UserNotifications
 
+
 @main
 struct SchoolAssistantWatchApp: App {
 
