@@ -1,11 +1,7 @@
-
 import SwiftUI
 import UserNotifications
-
-
 @main
 struct SchoolAssistantWatchApp: App {
-
     init() {
         UNUserNotificationCenter.current().delegate =
             WatchNotificationDelegate.shared
@@ -15,5 +11,9 @@ struct SchoolAssistantWatchApp: App {
         WindowGroup {
             ContentView()
         }
+        WKNotificationScene(
+            controller: ReminderNotificationController.self,
+            category: ReminderManager.notificationCategory
+        )
     }
 }
