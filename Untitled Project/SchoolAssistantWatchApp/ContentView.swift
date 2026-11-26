@@ -1,3 +1,4 @@
+import EventKit
 import SwiftUI
 import UserNotifications
 // Preserve existing activity storage keys for backward compatibility.
@@ -8,8 +9,20 @@ struct SchoolActivity: Identifiable, Codable, Sendable {
     var time: Date
     var location: String
     var instruction: String
+    /// True for activities read from Apple Calendar. These are edited in Calendar,
+    /// not on the watch. Optional so previously saved activities still decode.
+    var isFromCalendar: Bool? = nil
+    /// Name of a photo from the images website (calendar notes line "image: name").
+    var imageName: String? = nil
     var formattedTime: String {
         time.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    /// Short form for lists: "6:12 PM" today, otherwise "Thu 6:12 PM".
+    var shortTime: String {
+        Calendar.current.isDateInToday(time)
+            ? time.formatted(date: .omitted, time: .shortened)
+            : time.formatted(.dateTime.weekday(.abbreviated).hour().minute())
     }
 
     var steps: [String] {
@@ -23,6 +36,7 @@ private enum WatchRoute: Hashable {
     case reminder(UUID)
     case preview(UUID)
     case manage(UUID)
+    case photos
 }
 
 private struct ActivityEditorPresentation: Identifiable {
@@ -33,16 +47,24 @@ private struct ActivityEditorPresentation: Identifiable {
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var activities: [SchoolActivity] = []
+    @State private var calendarActivities: [SchoolActivity] = []
+    @State private var calendarStatus = "Checking calendar…"
+    @State private var calendarLoaded = false
     @State private var completedIDs: Set<UUID> = []
     @State private var navigationPath: [WatchRoute] = []
     @State private var editorPresentation: ActivityEditorPresentation?
     @State private var status = ""
     @State private var hasLoaded = false
     @State private var showDoneConfirmation = false
+    private static var demoFired = false
     private let storageKey = "savedSchoolActivities"
     private let completedKey = "completedSchoolActivityIDs"
+    private var allActivities: [SchoolActivity] {
+        activities + calendarActivities
+    }
+
     private var sortedActivities: [SchoolActivity] {
-        activities.sorted { $0.time < $1.time }
+        allActivities.sorted { $0.time < $1.time }
     }
 
     private var nextUnfinished: SchoolActivity? {
@@ -62,7 +84,7 @@ struct ContentView: View {
                 .navigationDestination(for: WatchRoute.self) { route in
                     switch route {
                     case .reminder(let id):
-                        if let activity = activities.first(where: { $0.id == id }) {
+                        if let activity = allActivities.first(where: { $0.id == id }) {
                             ReminderSwipeView(activity: activity) {
                                 finish(activity)
                             }
@@ -71,7 +93,7 @@ struct ContentView: View {
                             Text("Activity unavailable")
                         }
                     case .preview(let id):
-                        if let activity = activities.first(where: { $0.id == id }) {
+                        if let activity = allActivities.first(where: { $0.id == id }) {
                             ReminderSwipeView(activity: activity, isPreview: true) {
                                 // Preview never marks the activity as finished.
                                 // Return directly to this activity's management screen.
@@ -80,11 +102,14 @@ struct ContentView: View {
                         } else {
                             Text("Activity unavailable")
                         }
+                    case .photos:
+                        PhotosLinkView()
                     case .manage(let id):
-                        if let activity = activities.first(where: { $0.id == id }) {
+                        if let activity = allActivities.first(where: { $0.id == id }) {
                             AdminActivityView(
                                 activity: activity,
                                 isCompleted: completedIDs.contains(id),
+                                isFromCalendar: activity.isFromCalendar == true,
                                 onOpen: { navigationPath.append(.preview(id)) },
                                 onEdit: { beginEditing(activity) },
                                 onDelete: { delete(activity) },
@@ -105,8 +130,19 @@ struct ContentView: View {
                         loadActivities()
                         hasLoaded = true
                         scheduleNextReminder()
+                        Task { await refreshCalendar(requestAccess: true) }
+                        Task { await ImageSync.shared.refresh() }
                     }
                     openPendingNotification()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
+                    Task { await refreshCalendar(requestAccess: false) }
+                }
+                // Safety net: re-read the calendar every 15 s while the app is open,
+                // so a new event shows up without any button.
+                .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
+                    guard scenePhase == .active else { return }
+                    Task { await refreshCalendar(requestAccess: false) }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .openSchoolActivity)) { _ in
                     openPendingNotification()
@@ -114,6 +150,10 @@ struct ContentView: View {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         openPendingNotification()
+                        if hasLoaded {
+                            Task { await refreshCalendar(requestAccess: false) }
+                            Task { await ImageSync.shared.refresh() }
+                        }
                     } else if phase == .background {
                         // A later normal launch returns to management.
                         showDoneConfirmation = false
@@ -123,83 +163,75 @@ struct ContentView: View {
     }
     // After Done, keep admin controls hidden behind this acknowledgement.
     private var doneConfirmation: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 6) {
             Text("✓ Done")
-                .font(.title2.bold())
+                .font(.system(size: 36, weight: .heavy))
                 .foregroundStyle(.green)
             if let next = nextUnfinished {
                 Text("Next")
-                    .font(.caption)
-                Text("\(next.emoji) \(next.name)")
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.yellow)
+                HStack(spacing: 8) {
+                    ActivityIcon(activity: next, size: 48)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(next.name)
+                            .font(.system(size: 22, weight: .heavy))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        Text(next.time, style: .time)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.yellow)
+                    }
+                }
             } else {
                 Text("All done")
-                    .font(.headline)
+                    .font(.system(size: 24, weight: .heavy))
             }
-            Text("Press the Crown to exit")
-                .font(.caption2)
-                .multilineTextAlignment(.center)
         }
-        .padding(14)
+        .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.black)
     }
     // ONLY shown when the user opens the app normally.
     private var adminHome: some View {
         ScrollView {
-            VStack(spacing: 10) {
-                Text("Manage Activities")
-                    .font(.headline)
-                Button("+ Add Activity") {
-                    editorPresentation = ActivityEditorPresentation(existing: nil)
-                }
-                .buttonStyle(.borderedProminent)
+            VStack(spacing: 8) {
                 if sortedActivities.isEmpty {
-                    Text("No activities yet")
-                        .font(.caption)
+                    Text("No activities")
+                        .font(.system(size: 24, weight: .heavy))
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 30)
                 }
                 ForEach(sortedActivities) { activity in
-                    NavigationLink(value: WatchRoute.manage(activity.id)) {
-                        HStack(spacing: 6) {
-                            Text(activity.emoji)
-                            VStack(alignment: .leading, spacing: 2) {
+                    // Tapping opens the big reminder directly. No menus.
+                    NavigationLink(value: WatchRoute.reminder(activity.id)) {
+                        HStack(spacing: 8) {
+                            ActivityIcon(activity: activity, size: 48)
+                            VStack(alignment: .leading, spacing: 0) {
                                 Text(activity.name)
-                                    .font(.headline)
-                                    .lineLimit(2)
-                                Text(activity.formattedTime)
-                                    .font(.caption2)
+                                    .font(.system(size: 20, weight: .heavy))
+                                    .foregroundStyle(.white)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(activity.shortTime)
+                                    .font(.system(size: 17, weight: .bold))
+                                    .foregroundStyle(.yellow)
                             }
+                            Spacer(minLength: 0)
                             if completedIDs.contains(activity.id) {
-                                Text("✓").foregroundStyle(.green)
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 20, weight: .heavy))
+                                    .foregroundStyle(.green)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .accessibilityIdentifier("row-\(activity.name)")
                 }
-                // Admin-only testing controls.
-                Button("Test Reminder (15s)") {
-                    if let activity = nextUnfinished ?? sortedActivities.first {
-                        ReminderManager.test(for: activity) { value in status = value }
-                    } else {
-                        status = "Add an activity first"
-                    }
-                }
-                .font(.caption)
-                Button("Check Reminders") {
-                    UNUserNotificationCenter.current()
-                        .getPendingNotificationRequests { requests in
-                            Task { @MainActor in
-                                status = "\(requests.count) pending notifications"
-                            }
-                        }
-                }
-                .font(.caption2)
-                if !status.isEmpty {
-                    Text(status)
-                        .font(.caption2)
-                        .multilineTextAlignment(.center)
-                }
+                // The code to type on the photo website.
+                Text("Photo code \(ImageSync.shared.code)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 6)
             }
             .padding(.horizontal, 3)
         }
@@ -255,8 +287,49 @@ struct ContentView: View {
         }
     }
 
+    /// Pulls upcoming events from Apple Calendar and reschedules reminders.
+    private func refreshCalendar(requestAccess: Bool) async {
+        let sync = CalendarSync.shared
+        if requestAccess {
+            guard await sync.requestAccess() == .granted else {
+                calendarStatus = "Calendar access off. Allow it in Settings › Privacy › Calendars."
+                calendarLoaded = true
+                openPendingNotification()
+                return
+            }
+        } else if EKEventStore.authorizationStatus(for: .event) != .fullAccess {
+            return
+        }
+        let result = sync.fetchActivities()
+        let fingerprint = result.activities.map { "\($0.id)\($0.name)\($0.time)\($0.location)\($0.instruction)\($0.imageName ?? "")" }
+        if calendarLoaded && fingerprint == calendarActivities.map({ "\($0.id)\($0.name)\($0.time)\($0.location)\($0.instruction)\($0.imageName ?? "")" }) {
+            return
+        }
+        // Cancel reminders for calendar events that were moved or removed.
+        for old in calendarActivities {
+            ReminderManager.cancel(id: old.id)
+        }
+        calendarActivities = result.activities
+        calendarStatus = result.activities.isEmpty
+            ? "No upcoming events in \(result.sourceDescription)"
+            : "\(result.activities.count) from \(result.sourceDescription)"
+        calendarLoaded = true
+        scheduleNextReminder()
+        if UserDefaults.standard.bool(forKey: "demoReminder"), !Self.demoFired,
+           let next = nextUnfinished {
+            Self.demoFired = true
+            ReminderManager.test(for: next) { _ in }
+        }
+        openPendingNotification()
+        // An event that names a photo we don't have yet triggers a photo download.
+        let photos = ImageSync.shared
+        if result.activities.contains(where: { $0.imageName != nil && photos.fileURL(named: $0.imageName) == nil }) {
+            await photos.refresh()
+        }
+    }
+
     private func scheduleNextReminder() {
-        for activity in activities {
+        for activity in allActivities {
             ReminderManager.cancel(id: activity.id)
         }
         let now = Date()
@@ -290,28 +363,19 @@ struct ContentView: View {
             let saved = try? JSONDecoder().decode([SchoolActivity].self, from: data)
         {
             activities = saved
-            return
         }
-        activities = [
-            SchoolActivity(
-                name: "Math", emoji: "📚",
-                time: Date().addingTimeInterval(3600),
-                location: "Room 204", instruction: "Open math worksheet."),
-            SchoolActivity(
-                name: "Study Hall", emoji: "📖",
-                time: Date().addingTimeInterval(7200),
-                location: "Room 105",
-                instruction: "Open assignment\nWatch video\nComplete quiz"),
-        ]
-        saveActivities()
+        // Activities now come from Apple Calendar, so there is no sample data.
     }
 
     private func openPendingNotification() {
         guard let idString = UserDefaults.standard.string(forKey: "pendingSchoolActivityID"),
             let id = UUID(uuidString: idString)
         else { return }
-        guard activities.contains(where: { $0.id == id }) else {
-            UserDefaults.standard.removeObject(forKey: "pendingSchoolActivityID")
+        guard allActivities.contains(where: { $0.id == id }) else {
+            // Calendar events load asynchronously; keep the request until they have.
+            if calendarLoaded {
+                UserDefaults.standard.removeObject(forKey: "pendingSchoolActivityID")
+            }
             return
         }
         editorPresentation = nil
@@ -326,6 +390,7 @@ struct ContentView: View {
 struct AdminActivityView: View {
     let activity: SchoolActivity
     let isCompleted: Bool
+    var isFromCalendar = false
     let onOpen: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -333,18 +398,38 @@ struct AdminActivityView: View {
     @State private var confirmDelete = false
     var body: some View {
         ScrollView {
-            VStack(spacing: 9) {
-                Text(activity.emoji).font(.title)
-                Text(activity.name).font(.headline)
-                Text(activity.formattedTime).font(.caption)
-                Text("📍 \(activity.location)").font(.caption)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    ActivityIcon(activity: activity, size: 44)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(activity.name).font(.headline).fixedSize(horizontal: false, vertical: true)
+                        Text(activity.shortTime).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
                 Button("Preview Reminder") { onOpen() }
-                Button("Edit Activity") { onEdit() }
+                    .buttonStyle(.borderedProminent)
+                if !activity.location.isEmpty {
+                    Text("📍 \(activity.location)").font(.caption)
+                }
+                if !activity.steps.isEmpty {
+                    Text(activity.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
+                        .font(.caption2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if isCompleted {
                     Button("Mark Unfinished") { onReset() }
                 }
-                Button("Delete Activity", role: .destructive) {
-                    confirmDelete = true
+                if isFromCalendar {
+                    Label("From Apple Calendar. Edit it on iPhone.", systemImage: "calendar")
+                        .font(.caption2)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button("Edit Activity") { onEdit() }
+                    Button("Delete Activity", role: .destructive) {
+                        confirmDelete = true
+                    }
                 }
             }
         }
@@ -458,9 +543,14 @@ struct ActivityEditorView: View {
                 TextField("Step 1", text: $step1)
                 TextField("Step 2", text: $step2)
                 TextField("Step 3", text: $step3)
+                if time < Date() {
+                    Text("Pick a time in the future")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 Button("Save Activity") { save() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || time < Date())
             }
             .padding(.horizontal, 4)
         }
@@ -516,7 +606,7 @@ struct ActivityEditorView: View {
     private var dateSelection: some View {
         VStack(spacing: 10) {
             Text("Choose Date").font(.headline)
-            DatePicker("Date", selection: $time, displayedComponents: .date)
+            DatePicker("Date", selection: $time, in: Date()..., displayedComponents: .date)
             Button("Done") { page = .form }
                 .buttonStyle(.borderedProminent)
         }
@@ -684,7 +774,8 @@ enum ReminderManager {
             "activityName": activity.name,
             "activityEmoji": activity.emoji,
             "activityTime": activity.time.formatted(date: .omitted, time: .shortened),
-            "activityLocation": activity.location
+            "activityLocation": activity.location,
+            "activityImage": activity.imageName ?? ""
         ]
         return UNNotificationRequest(
             identifier: identifier,
